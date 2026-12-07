@@ -29,6 +29,21 @@ const db = openDb();
 seedIfEmpty(db);
 
 const DATA_DIR = path.join(__dirname, 'data');
+const PHOTO_DIR = path.join(DATA_DIR, 'photos');
+const PHOTO_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+
+function saveDriverPhoto(id, dataB64, mime) {
+  const ext = PHOTO_TYPES[mime];
+  if (!ext) return { ok: false, error: 'الصورة لازم تكون JPG أو PNG أو WEBP' };
+  const buf = Buffer.from(String(dataB64 || ''), 'base64');
+  if (!buf.length) return { ok: false, error: 'الملف فاضي' };
+  if (buf.length > 3 * 1024 * 1024) return { ok: false, error: 'الصورة كبيرة — الحد ٣ ميجا' };
+  fs.mkdirSync(PHOTO_DIR, { recursive: true });
+  const name = `driver-${id}-${Date.now()}.${ext}`;
+  fs.writeFileSync(path.join(PHOTO_DIR, name), buf);
+  return { ok: true, name };
+}
+
 function licenseStatus() {
   return license.status({ dataDir: DATA_DIR, db });
 }
@@ -224,6 +239,7 @@ function buildState(dateParam) {
       distance_km: t.distance_km,
       driver_id: t.driver_id,
       driver_name: driver ? driver.name : null,
+      driver_photo: driver ? (driver.photo || null) : null,
       company_id: t.company_id || null,
       company_name: (COMPANY_MAP.get(t.company_id) || {}).name || null,
       status: t.status,
@@ -242,9 +258,11 @@ function buildState(dateParam) {
     plate: d.plate,
     load: byDriver.get(d.id).length,
     max_trips: MAX_TRIPS,
+    photo: d.photo || null,
     rating: driverRating(d.id),
     areas_count: new Set(byDriver.get(d.id).map(t => t.from_area)).size,
     rate: d.rate == null ? tripRate : d.rate,
+    own_rate: d.rate == null ? null : d.rate,
     done: byDriver.get(d.id).filter(t => t.status === 'done').length,
     trips: byDriver.get(d.id)
   }));
@@ -296,7 +314,7 @@ function buildStats(period) {
   const waiting = rows.filter(r => !r.driver_id && r.status !== 'done').length;
   const km = Math.round(rows.reduce((s, r) => s + (r.distance_km || 0), 0));
 
-  const drivers = db.prepare('SELECT id, name, area, phone, rate FROM drivers WHERE active = 1 ORDER BY id').all();
+  const drivers = db.prepare('SELECT id, name, area, phone, rate, photo FROM drivers WHERE active = 1 ORDER BY id').all();
   const tripRate = getSetting(db, 'trip_rate', DEFAULT_TRIP_RATE);
   const COMPANY_MAP = companyMap();
   const byDriver = drivers.map(d => {
@@ -304,10 +322,12 @@ function buildStats(period) {
     const dDone = mine.filter(r => r.status === 'done').length;
     const rate = d.rate == null ? tripRate : d.rate;
     return {
-      id: d.id, name: d.name, area: d.area,
+      id: d.id, name: d.name, area: d.area, photo: d.photo || null,
       total: mine.length, done: dDone, remaining: mine.length - dDone,
       rate: mine.length ? Math.round((dDone / mine.length) * 100) : 0,
       trip_rate: rate,
+      own_rate: d.rate == null ? null : d.rate,
+      uses_default: d.rate == null,
       balance: dDone * rate
     };
   });
@@ -492,6 +512,14 @@ function importTable(buffer, filename) {
   return { imported: imported.length, codes: imported.slice(0, 5), skipped };
 }
 
+/* ---------- تصدير CSV ---------- */
+
+const csvCell = v => {
+  const t = String(v == null ? '' : v);
+  return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+};
+const csvText = rows => '\uFEFF' + rows.map(r => r.map(csvCell).join(',')).join('\r\n');
+
 /* ---------- جلسات السواقين ---------- */
 
 function driverFromToken(token) {
@@ -524,7 +552,7 @@ function driverState(driver) {
   const started = rows.find(t => t.status === 'started');
   const next = started || rows.find(t => t.status === 'scheduled') || null;
   return {
-    driver: { id: driver.id, name: driver.name, phone: driver.phone, area: driver.area, car: driver.car, plate: driver.plate },
+    driver: { id: driver.id, name: driver.name, phone: driver.phone, area: driver.area, car: driver.car, plate: driver.plate, photo: driver.photo || null },
     date,
     trips: rows,
     stats: { total: rows.length, done, remaining: rows.length - done, current_id: next ? next.id : null }
@@ -545,7 +573,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     // ملفات ثابتة
-    if (method === 'GET' && !pathname.startsWith('/api/')) {
+    if (method === 'GET' && !pathname.startsWith('/api/') && !pathname.startsWith('/photos/')) {
       let filePath;
       if (pathname === '/' ) filePath = path.join(PUBLIC_DIR, 'index.html');
       else if (pathname === '/driver' || pathname === '/driver/') filePath = path.join(PUBLIC_DIR, 'driver.html');
@@ -631,6 +659,120 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, buildState(parsed.searchParams.get('date') || undefined));
     }
 
+    // تقرير شركة واحدة
+    if (pathname === '/api/reports.xlsx' && method === 'GET' && parsed.searchParams.get('company')) {
+      const companyId = Number(parsed.searchParams.get('company'));
+      const c = db.prepare('SELECT * FROM companies WHERE id = ?').get(companyId);
+      if (!c) return sendJson(res, 404, { ok: false, error: 'الشركة غير موجودة' });
+      const period = parsed.searchParams.get('period') || 'month';
+      const st = buildStats(period);
+      const periodName = st.period === 'week' ? 'الأسبوع' : st.period === 'month' ? 'الشهر' : 'السنة';
+      const rateMap = new Map(db.prepare('SELECT id, rate FROM drivers').all().map(d => [d.id, d.rate == null ? st.totals.trip_rate : d.rate]));
+      const rows = db.prepare(`
+        SELECT t.code, t.trip_date, t.time, t.from_area, t.to_area, t.status, t.distance_km, t.driver_id,
+               d.name AS driver_name
+        FROM trips t LEFT JOIN drivers d ON d.id = t.driver_id
+        WHERE t.company_id = ? AND t.trip_date >= ? AND t.trip_date <= ?
+        ORDER BY t.trip_date, t.time
+      `).all(companyId, st.from, st.to);
+      const statusAr = { scheduled: 'مجدولة', started: 'جارية', done: 'خلصت', canceled: 'ملغية' };
+      const done = rows.filter(r => r.status === 'done');
+      const amount = done.reduce((sum, r) => sum + (rateMap.get(r.driver_id) || 0), 0);
+      const km = Math.round(rows.reduce((sum, r) => sum + (r.distance_km || 0), 0));
+      const driverMap = new Map();
+      for (const r of rows) {
+        if (!r.driver_id) continue;
+        const e = driverMap.get(r.driver_id) || { name: r.driver_name || '—', trips: 0, done: 0, amount: 0 };
+        e.trips++;
+        if (r.status === 'done') { e.done++; e.amount += rateMap.get(r.driver_id) || 0; }
+        driverMap.set(r.driver_id, e);
+      }
+      const summaryRows = [
+        ['ريبورت شركة: ' + c.name, ''],
+        ['جهة الاتصال', c.contact || '—'],
+        ['الموبايل', c.phone || '—'],
+        ['الإيميل', c.email || '—'],
+        ['الفترة', periodName],
+        ['من', st.from],
+        ['إلى', st.to],
+        ['', ''],
+        ['كل الرحلات (الفترة)', rows.length],
+        ['رحلات خلصت', done.length],
+        ['رحلات لسه ما خلصتش', rows.length - done.length],
+        ['رحلات من غير سواق', rows.filter(r => !r.driver_id).length],
+        ['إجمالي المسافة (كم)', km],
+        ['عدد السواقين المستخدمين', driverMap.size],
+        ['قيمة الرحلات المنتهية (جنيه)', amount]
+      ];
+      const driverRows = [['السواق', 'رحلات الفترة', 'رحلات خلصت', 'قيمة الرحلات المنتهية (جنيه)']]
+        .concat([...driverMap.values()].sort((a, b) => b.trips - a.trips).map(d => [d.name, d.trips, d.done, d.amount]));
+      const tripRows = [['كود الرحلة', 'التاريخ', 'الميعاد', 'من', 'إلى', 'السواق', 'الحالة', 'المسافة (كم)']]
+        .concat(rows.map(r => [r.code, r.trip_date, r.time, r.from_area, r.to_area, r.driver_name || '', statusAr[r.status] || r.status, r.distance_km]));
+      const buf = buildXlsx([
+        { name: 'ملخص', rows: summaryRows },
+        { name: 'السواقين', rows: driverRows },
+        { name: 'الرحلات', rows: tripRows }
+      ]);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': `attachment; filename="masar-company-${companyId}-${st.period}-${st.to}.xlsx"`,
+        'Content-Length': buf.length
+      });
+      return res.end(buf);
+    }
+
+    // تفاصيل شركة واحدة: أرقامها وسواقينها ورحلاتها
+    const companyDetailMatch = pathname.match(/^\/api\/companies\/(\d+)\/detail$/);
+    if (companyDetailMatch && method === 'GET') {
+      const id = Number(companyDetailMatch[1]);
+      const c = db.prepare('SELECT * FROM companies WHERE id = ?').get(id);
+      if (!c) return sendJson(res, 404, { ok: false, error: 'الشركة غير موجودة' });
+      const reqPeriod = parsed.searchParams.get('period');
+      const period = ['week', 'month', 'year'].includes(reqPeriod) ? reqPeriod : 'month';
+      const st = buildStats(period);
+      const rateMap = new Map(db.prepare('SELECT id, rate FROM drivers').all().map(d => [d.id, d.rate == null ? st.totals.trip_rate : d.rate]));
+      const rows = db.prepare(`
+        SELECT t.id, t.code, t.trip_date, t.time, t.from_area, t.to_area, t.status, t.distance_km, t.driver_id,
+               d.name AS driver_name, d.photo AS driver_photo
+        FROM trips t LEFT JOIN drivers d ON d.id = t.driver_id
+        WHERE t.company_id = ? AND t.trip_date >= ? AND t.trip_date <= ?
+        ORDER BY t.trip_date DESC, t.time DESC
+      `).all(id, st.from, st.to);
+      const allTime = db.prepare("SELECT COUNT(*) AS total, COALESCE(SUM(status = 'done'), 0) AS done FROM trips WHERE company_id = ?").get(id);
+      const done = rows.filter(r => r.status === 'done');
+      const driverMap = new Map();
+      for (const r of rows) {
+        if (!r.driver_id) continue;
+        const e = driverMap.get(r.driver_id) || { id: r.driver_id, name: r.driver_name || '—', photo: r.driver_photo || null, trips: 0, done: 0, amount: 0 };
+        e.trips++;
+        if (r.status === 'done') { e.done++; e.amount += rateMap.get(r.driver_id) || 0; }
+        driverMap.set(r.driver_id, e);
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        company: c,
+        period,
+        from: st.from,
+        to: st.to,
+        stats: {
+          trips: rows.length,
+          done: done.length,
+          open: rows.length - done.length,
+          waiting: rows.filter(r => !r.driver_id).length,
+          km: Math.round(rows.reduce((sum, r) => sum + (r.distance_km || 0), 0)),
+          drivers_used: driverMap.size,
+          amount: done.reduce((sum, r) => sum + (rateMap.get(r.driver_id) || 0), 0),
+          trips_all: allTime.total,
+          done_all: allTime.done
+        },
+        drivers: [...driverMap.values()].sort((a, b) => b.trips - a.trips),
+        trips: rows.slice(0, 100).map(r => ({
+          code: r.code, trip_date: r.trip_date, time: r.time, from_area: r.from_area, to_area: r.to_area,
+          status: r.status, distance_km: r.distance_km, driver_name: r.driver_name || null, driver_photo: r.driver_photo || null
+        }))
+      });
+    }
+
     if (pathname === '/api/reports.xlsx' && method === 'GET') {
       const period = parsed.searchParams.get('period') || 'week';
       const st = buildStats(period);
@@ -668,9 +810,9 @@ const server = http.createServer(async (req, res) => {
       ];
 
       const driverRows = [
-        ['السواق', 'المنطقة', 'رحلات الفترة', 'رحلات خلصت (الفترة)', 'سعر الرحلة (جنيه)', 'مستحق الفترة (جنيه)', 'كل الرحلات المنتهية', 'إجمالي المستحق (جنيه)']
+        ['السواق', 'المنطقة', 'رحلات الفترة', 'رحلات خلصت (الفترة)', 'سعر الرحلة (جنيه)', 'نوع السعر', 'مستحق الفترة (جنيه)', 'كل الرحلات المنتهية', 'إجمالي المستحق (جنيه)']
       ].concat(st.by_driver.map(d => [
-        d.name, d.area, d.total, d.done, d.trip_rate, d.balance, d.done_all, d.balance_all
+        d.name, d.area, d.total, d.done, d.trip_rate, d.uses_default ? 'السعر الافتراضي' : 'سعر خاص', d.balance, d.done_all, d.balance_all
       ]));
 
       const companyRows = [
@@ -711,11 +853,82 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       const rate = Number(body.trip_rate);
       if (!Number.isFinite(rate) || rate < 0) return sendJson(res, 400, { ok: false, error: 'سعر الرحلة لازم يكون رقم موجب' });
+      if (rate > 1000000) return sendJson(res, 400, { ok: false, error: 'السعر كبير أوي — راجع الرقم' });
       setSetting(db, 'trip_rate', Math.round(rate * 100) / 100);
       return sendJson(res, 200, { ok: true, trip_rate: Math.round(rate * 100) / 100, state: buildState() });
     }
 
+    // توحيد سعر الرحلة لكل السواقين النشطين في خطوة واحدة
+    if (pathname === '/api/settings/apply-rate-all' && method === 'POST') {
+      const body = await readJson(req);
+      const rate = Number(body.trip_rate);
+      if (!Number.isFinite(rate) || rate < 0) return sendJson(res, 400, { ok: false, error: 'سعر الرحلة لازم يكون رقم موجب' });
+      if (rate > 1000000) return sendJson(res, 400, { ok: false, error: 'السعر كبير أوي — راجع الرقم' });
+      const value = Math.round(rate * 100) / 100;
+      const info = db.prepare('UPDATE drivers SET rate = ? WHERE active = 1').run(value);
+      setSetting(db, 'trip_rate', value);
+      return sendJson(res, 200, { ok: true, trip_rate: value, updated: Number(info.changes), state: buildState() });
+    }
+
+    if (pathname === '/api/drivers' && method === 'POST') {
+      const body = await readJson(req);
+      const name = String(body.name || '').trim();
+      const phone = String(body.phone || '').replace(/[^\d]/g, '').replace(/^20/, '0');
+      const area = normalArea(body.area);
+      if (!name) return sendJson(res, 400, { ok: false, error: 'اكتب اسم السواق' });
+      if (phone.length < 10) return sendJson(res, 400, { ok: false, error: 'رقم الموبايل مش صح' });
+      if (!area) return sendJson(res, 400, { ok: false, error: 'اختار منطقة السواق' });
+      if (db.prepare('SELECT id FROM drivers WHERE phone = ?').get(phone)) {
+        return sendJson(res, 400, { ok: false, error: 'الرقم ده مسجّل لسواق تاني' });
+      }
+      const rate = body.rate === '' || body.rate == null ? null : Number(body.rate);
+      const info = db.prepare('INSERT INTO drivers (name, phone, area, car, plate, rate, photo) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(name, phone, area, String(body.car || '').trim(), String(body.plate || '').trim(),
+             rate != null && Number.isFinite(rate) ? rate : null, null);
+      const id = Number(info.lastInsertRowid);
+      if (body.photo && body.mime) {
+        const saved = saveDriverPhoto(id, body.photo, body.mime);
+        if (saved.ok) db.prepare('UPDATE drivers SET photo = ? WHERE id = ?').run(saved.name, id);
+      }
+      return sendJson(res, 200, { ok: true, id, state: buildState() });
+    }
+
+    const photoMatch = pathname.match(/^\/api\/drivers\/(\d+)\/photo$/);
+    if (photoMatch && method === 'POST') {
+      const id = Number(photoMatch[1]);
+      const d = db.prepare('SELECT * FROM drivers WHERE id = ?').get(id);
+      if (!d) return sendJson(res, 404, { ok: false, error: 'السواق غير موجود' });
+      const body = await readJson(req);
+      const saved = saveDriverPhoto(id, body.data, body.mime);
+      if (!saved.ok) return sendJson(res, 400, { ok: false, error: saved.error });
+      db.prepare('UPDATE drivers SET photo = ? WHERE id = ?').run(saved.name, id);
+      if (d.photo && d.photo !== saved.name) {
+        try { fs.unlinkSync(path.join(PHOTO_DIR, d.photo)); } catch (e) {}
+      }
+      return sendJson(res, 200, { ok: true, photo: saved.name, state: buildState() });
+    }
+
+    if (pathname.startsWith('/photos/') && method === 'GET') {
+      const name = path.basename(pathname.slice('/photos/'.length));
+      const file = path.join(PHOTO_DIR, name);
+      if (!file.startsWith(PHOTO_DIR) || !fs.existsSync(file)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('مفيش صورة');
+      }
+      const ext = path.extname(name).slice(1).toLowerCase();
+      const type = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=86400' });
+      return res.end(fs.readFileSync(file));
+    }
+
     const driverMatch = pathname.match(/^\/api\/drivers\/(\d+)$/);
+    if (driverMatch && method === 'DELETE') {
+      const id = Number(driverMatch[1]);
+      const d = db.prepare('SELECT * FROM drivers WHERE id = ?').get(id);
+      if (!d) return sendJson(res, 404, { ok: false, error: 'السواق غير موجود' });
+      db.prepare('UPDATE drivers SET active = 0 WHERE id = ?').run(id);
+      return sendJson(res, 200, { ok: true, state: buildState() });
+    }
     if (driverMatch && (method === 'PATCH' || method === 'PUT')) {
       const id = Number(driverMatch[1]);
       const body = await readJson(req);
@@ -724,6 +937,7 @@ const server = http.createServer(async (req, res) => {
       if ('rate' in body) {
         const rate = body.rate === null || body.rate === '' ? null : Number(body.rate);
         if (rate != null && (!Number.isFinite(rate) || rate < 0)) return sendJson(res, 400, { ok: false, error: 'سعر الرحلة لازم يكون رقم موجب' });
+        if (rate != null && rate > 1000000) return sendJson(res, 400, { ok: false, error: 'السعر كبير أوي — راجع الرقم' });
         db.prepare('UPDATE drivers SET rate = ? WHERE id = ?').run(rate, id);
       }
       if ('name' in body || 'phone' in body || 'area' in body || 'car' in body || 'plate' in body) {
@@ -856,19 +1070,48 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...out, state: buildState() });
     }
 
+    // تصدير الرحلات الحقيقية: ?date=YYYY-MM-DD لليوم المحدد، أو ?all=1 لكل الرحلات
+    if (pathname === '/api/trips.csv' && method === 'GET') {
+      const all = parsed.searchParams.get('all') === '1';
+      const date = parsed.searchParams.get('date') || todayCairo();
+      const statusAr = { scheduled: 'مجدولة', started: 'جارية', done: 'خلصت', canceled: 'ملغية' };
+      const rows = all
+        ? db.prepare(`
+            SELECT t.*, d.name AS driver_name, c.name AS company_name
+            FROM trips t LEFT JOIN drivers d ON d.id = t.driver_id LEFT JOIN companies c ON c.id = t.company_id
+            ORDER BY t.trip_date, t.time`).all()
+        : db.prepare(`
+            SELECT t.*, d.name AS driver_name, c.name AS company_name
+            FROM trips t LEFT JOIN drivers d ON d.id = t.driver_id LEFT JOIN companies c ON c.id = t.company_id
+            WHERE t.trip_date = ? ORDER BY t.time`).all(date);
+      const out = [[
+        'كود', 'من', 'عنوان الانطلاق', 'إلى', 'عنوان الوصول', 'الوقت', 'التاريخ',
+        'عدد الركاب', 'المسافة', 'ملاحظات', 'السواق', 'الشركة', 'الحالة'
+      ]].concat(rows.map(t => [
+        t.code, t.from_area, t.from_address || '', t.to_area, t.to_address || '', t.time, t.trip_date,
+        t.passengers, t.distance_km, t.notes || '', t.driver_name || '', t.company_name || '',
+        statusAr[t.status] || t.status
+      ]));
+      const name = all ? 'masar-trips-all.csv' : `masar-trips-${date}.csv`;
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${name}"`
+      });
+      return res.end(csvText(out));
+    }
+
+    // نموذج فاضي للإدخال اليدوي (سطر عنوان + سطر مثال)
     if (pathname === '/api/template.csv' && method === 'GET') {
       const today = todayCairo();
-      const lines = [
-        'كود,من,عنوان الانطلاق,إلى,عنوان الوصول,الوقت,التاريخ,عدد الركاب,المسافة,ملاحظات',
-        `TR-2001,المعادي,١٢ شارع ٩ المعادي,مدينة نصر,٨ شارع عباس العقاد,08:30,${today},2,22,رحلة صباحية`,
-        `TR-2002,التجمع الخامس,الحي الأول,المعادي,٣ شارع ٢١٦,10:15,${today},1,26,`,
-        `TR-2003,المهندسين,٢٢ شارع جامعة الدول,الزمالك,١٥ شارع البرازيل,13:00,${today},3,7,`
+      const out = [
+        ['كود', 'من', 'عنوان الانطلاق', 'إلى', 'عنوان الوصول', 'الوقت', 'التاريخ', 'عدد الركاب', 'المسافة', 'ملاحظات'],
+        ['TR-2001', 'المعادي', '١٢ شارع ٩ المعادي', 'مدينة نصر', '٨ شارع عباس العقاد', '08:30', today, 2, 22, 'رحلة صباحية']
       ];
       res.writeHead(200, {
         'Content-Type': 'text/csv; charset=utf-8',
         'Content-Disposition': 'attachment; filename="masar-trips-template.csv"'
       });
-      return res.end('\uFEFF' + lines.join('\r\n'));
+      return res.end(csvText(out));
     }
 
     if (pathname === '/api/reset' && method === 'POST') {
