@@ -304,7 +304,7 @@ function buildStats(period) {
   const from = fromDate.toISOString().slice(0, 10);
 
   const rows = db.prepare(`
-    SELECT trip_date, status, driver_id, distance_km
+    SELECT trip_date, status, driver_id, distance_km, company_id, time, from_area, to_area
     FROM trips WHERE trip_date >= ? AND trip_date <= ?
   `).all(from, to);
 
@@ -373,9 +373,76 @@ function buildStats(period) {
     series = dayList;
   }
 
+  // الفترة اللي فاتت (نفس الطول) — للمقارنة
+  const prevToDate = new Date(from + 'T12:00:00Z');
+  prevToDate.setUTCDate(prevToDate.getUTCDate() - 1);
+  const prevTo = prevToDate.toISOString().slice(0, 10);
+  const prevFromDate = new Date(prevTo + 'T12:00:00Z');
+  prevFromDate.setUTCDate(prevFromDate.getUTCDate() - (days - 1));
+  const prevFrom = prevFromDate.toISOString().slice(0, 10);
+  const prevRows = db.prepare('SELECT status FROM trips WHERE trip_date >= ? AND trip_date <= ?').all(prevFrom, prevTo);
+  const prevDone = prevRows.filter(r => r.status === 'done').length;
+  const prevTrips = prevRows.length;
+  const prevRate = prevTrips ? Math.round((prevDone / prevTrips) * 100) : 0;
+  const pctChange = (now, was) => (was ? Math.round(((now - was) / was) * 100) : (now ? 100 : 0));
+  const prev = {
+    from: prevFrom, to: prevTo, trips: prevTrips, done: prevDone, rate: prevRate,
+    delta_trips: pctChange(rows.length, prevTrips),
+    delta_done: pctChange(done, prevDone),
+    delta_rate: (rows.length ? Math.round((done / rows.length) * 100) : 0) - prevRate
+  };
+
+  // تفصيل الشركات في الفترة
+  const rateOf = id => {
+    const d = drivers.find(x => x.id === id);
+    return d ? (d.rate == null ? tripRate : d.rate) : 0;
+  };
+  const companyRows = db.prepare('SELECT id, name FROM companies WHERE active = 1 ORDER BY id').all();
+  const byCompany = companyRows.map(c => {
+    const mine = rows.filter(r => r.company_id === c.id);
+    const mineDone = mine.filter(r => r.status === 'done');
+    return {
+      id: c.id, name: c.name, trips: mine.length, done: mineDone.length,
+      balance: mineDone.reduce((sum, r) => sum + rateOf(r.driver_id), 0)
+    };
+  }).filter(c => c.trips > 0).sort((a, b) => b.trips - a.trips);
+
+  // شريط النهاردة
+  const todayRows = rows.filter(r => r.trip_date === to);
+  const todayDone = todayRows.filter(r => r.status === 'done').length;
+  const nowHHMM = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hour12: false
+  }).format(new Date()).slice(0, 5);
+  const openToday = todayRows.filter(r => r.status !== 'done').sort((a, b) => String(a.time).localeCompare(String(b.time)));
+  const nextTrip = openToday.find(r => String(r.time) >= nowHHMM) || openToday[0] || null;
+  const todayStrip = {
+    date: to,
+    now: nowHHMM,
+    trips: todayRows.length,
+    done: todayDone,
+    started: todayRows.filter(r => r.status === 'started').length,
+    waiting: todayRows.filter(r => !r.driver_id && r.status !== 'done').length,
+    drivers_busy: new Set(todayRows.filter(r => r.driver_id).map(r => r.driver_id)).size,
+    rate: todayRows.length ? Math.round((todayDone / todayRows.length) * 100) : 0,
+    next: nextTrip ? {
+      code: nextTrip.code, time: nextTrip.time, from_area: nextTrip.from_area, to_area: nextTrip.to_area,
+      driver_name: nextTrip.driver_id ? (drivers.find(d => d.id === nextTrip.driver_id) || {}).name || null : null
+    } : null
+  };
+
+  // ساعات الذروة في الفترة
+  const hours = Array.from({ length: 24 }, (_, h) => ({
+    hour: h,
+    trips: rows.filter(r => r.time && Number(String(r.time).slice(0, 2)) === h).length
+  }));
+
   return {
     period: p,
     from, to,
+    prev,
+    today: todayStrip,
+    by_company: byCompany,
+    hours,
     totals: {
       trips: rows.length, done, started, assigned, waiting,
       rate: rows.length ? Math.round((done / rows.length) * 100) : 0,
